@@ -29,39 +29,43 @@ else:
 BINARY = Path(sys.argv.pop(1) if len(sys.argv) > 1 else
               "target/release/az-pipeline-watch").resolve()
 URL = b"https://dev.azure.com/org/project/_build/results?buildId=123\n"
+LOADING = b"Loading metadata pipeline..."
 
+
+def fake_az_environment(root, api_error=False, scenario=None):
+    fixture = (Path(__file__).parent / "fixtures" / "az").resolve()
+    if os.name == "nt":
+        # Real Azure CLI on Windows is a batch file, not an executable.
+        (root / "az.cmd").write_text(
+            '@"%WATCH_TEST_PYTHON%" "%WATCH_TEST_AZ_SCRIPT%" %*\r\n')
+    else:
+        mock = root / "az"
+        shutil.copyfile(fixture, mock)
+        mock.chmod(0o755)
+    return dict(os.environ, PATH=f"{root}{os.pathsep}{os.environ['PATH']}",
+                WATCH_TEST_STATE=str(root),
+                WATCH_TEST_PYTHON=sys.executable,
+                WATCH_TEST_AZ_SCRIPT=str(fixture),
+                WATCH_TEST_SCENARIO=scenario or "",
+                WATCH_TEST_API_ERROR="1" if api_error else "0")
 
 
 class TerminalSession:
-    def __init__(self, *flags, api_error=False, delay_resource=None, scenario=None):
+    def __init__(self, *flags, api_error=False, delay_resource=None, scenario=None, columns=200):
         self.directory = tempfile.TemporaryDirectory(prefix="watch-integration-")
         self.root = Path(self.directory.name)
         if delay_resource:
             self.delay_call(delay_resource)
-        fixture = (Path(__file__).parent / "fixtures" / "az").resolve()
-        if os.name == "nt":
-            # Real Azure CLI on Windows is a batch file, not an executable.
-            (self.root / "az.cmd").write_text(
-                '@"%WATCH_TEST_PYTHON%" "%WATCH_TEST_AZ_SCRIPT%" %*\r\n')
-        else:
-            mock = self.root / "az"
-            shutil.copyfile(fixture, mock)
-            mock.chmod(0o755)
-        env = dict(os.environ, PATH=f"{self.root}{os.pathsep}{os.environ['PATH']}",
-                   WATCH_TEST_STATE=str(self.root),
-                   WATCH_TEST_PYTHON=sys.executable,
-                   WATCH_TEST_AZ_SCRIPT=str(fixture),
-                   WATCH_TEST_SCENARIO=scenario or "",
-                   WATCH_TEST_API_ERROR="1" if api_error else "0")
+        env = fake_az_environment(self.root, api_error, scenario)
         if os.name == "nt":
             self.process = PtyProcess.spawn(
-                [str(BINARY), *flags], env=env, dimensions=(40, 200),
+                [str(BINARY), *flags], env=env, dimensions=(40, columns),
                 backend=Backend.ConPTY,
             )
         else:
             self.master, self.slave = pty.openpty()
             fcntl.ioctl(self.slave, termios.TIOCSWINSZ,
-                        struct.pack("HHHH", 40, 200, 0, 0))
+                        struct.pack("HHHH", 40, columns, 0, 0))
             self.settings = termios.tcgetattr(self.slave)
             self.process = subprocess.Popen(
                 [str(BINARY), *flags], stdin=self.slave, stdout=self.slave,
@@ -185,21 +189,304 @@ class TerminalSession:
     def release_call(self):
         (self.root / "delay-release").write_text("release")
 
+    def expect_loading_animation(self):
+        self.wait_for_delayed_call()
+        calls = (self.root / "calls.jsonl").read_text()
+        deadline = time.monotonic() + 5
+        while len(set(re.findall(rb"Loading metadata pipeline\.\.\. ([|/\\-])", self.output))) < 2:
+            if time.monotonic() >= deadline:
+                raise AssertionError("Loading indicator did not animate")
+            self.read()
+        if (self.root / "calls.jsonl").read_text() != calls:
+            raise AssertionError("Loading animation made extra Azure calls")
+
+    def resize(self, columns):
+        if os.name == "nt":
+            self.process.setwinsize(40, columns)
+        else:
+            fcntl.ioctl(self.slave, termios.TIOCSWINSZ,
+                        struct.pack("HHHH", 40, columns, 0, 0))
+
+    def expect_layout(self, width=None, sections=3, contains=b""):
+        deadline = time.monotonic() + 5
+        while True:
+            pending = self.output[self.position:]
+            borders = list(re.finditer(rb"\+-[^\r\n]*?\+", pending))
+            for index in range(len(borders) - sections * 2 + 1):
+                group = borders[index:index + sections * 2]
+                if not group[0][0].startswith(b"+-- Pipeline info "):
+                    continue
+                actual_width = len(group[0][0])
+                if width is not None and actual_width != width:
+                    continue
+                frame = pending[group[0].start():group[-1].end()]
+                if all(len(border[0]) == actual_width for border in group) and contains in frame:
+                    self.position += group[-1].end()
+                    return bytes(frame)
+            if time.monotonic() >= deadline:
+                raise AssertionError(f"Did not receive a shared-width layout of {width} columns")
+            self.read()
+
 
 class TerminalIntegrationTests(unittest.TestCase):
-    def test_resumed_not_started_pipeline_can_select_and_approve(self):
-        with TerminalSession("--once", scenario="resumed") as session:
+    def assert_stage_table(self, frame, expected=()):
+        stages = frame.split(b"+-- Stages & approvals ", 1)[1]
+        rows = []
+        positions = None
+        columns = [bytearray() for _ in range(4)]
+        for line in stages.splitlines():
+            if not (line.startswith(b"| ") and line.endswith(b" |")):
+                continue
+            body = line[2:-2]
+            cells = body.split(b" | ")
+            if len(cells) != 4:
+                continue
+            current = [match.start() for match in re.finditer(rb" \| ", body)]
+            if positions is None:
+                positions = current
+            self.assertEqual(current, positions)
+            rows.append(cells)
+            for column, cell in zip(columns, cells):
+                column.extend(cell)
+        self.assertTrue(rows, frame.decode(errors="replace"))
+        self.assertEqual([cell.strip() for cell in rows[0]],
+                         [b"Stage", b"Status", b"Name", b"Approvals"])
+        for index, value in expected:
+            self.assertIn(re.sub(rb"\s+", b"", value),
+                          re.sub(rb"\s+", b"", columns[index]))
+
+    def test_monitor_resize_reflows_cached_data_during_delayed_read(self):
+        with TerminalSession(URL.decode().strip(), "--interval", "30",
+                             scenario="resumed", columns=200) as session:
+            stage = b"UAT #2"
+            frame = session.expect_layout(contains=stage)
+            self.assert_stage_table(frame, [(0, stage), (1, b"pending"),
+                                            (3, b"Approval UAT-new: pending")])
+            wide = len(frame.splitlines()[0])
+            self.assertLess(wide, 200)
+            session.delay_call("builds")
+            session.send(b"r")
+            session.wait_for_delayed_call()
+            calls = (session.root / "calls.jsonl").read_text()
+            session.resize(40)
+            frame = session.expect_layout(40, contains=stage)
+            self.assert_stage_table(frame, [(0, stage), (3, b"Approval UAT-new: pending")])
+            session.resize(30)
+            frame = session.expect_layout(30, contains=b"Stage:")
+            self.assertIn(b"Status:", frame)
+            self.assertIn(b"Approvals:", frame)
+            session.resize(200)
+            frame = session.expect_layout(wide, contains=stage)
+            self.assert_stage_table(frame, [(0, stage)])
+            self.assertEqual((session.root / "calls.jsonl").read_text(), calls)
+            session.request_exit()
+            session.expect("Stopping monitoring; waiting")
+            session.release_call()
+            session.finish()
+            self.assertEqual(session.votes(), [])
+
+    def test_selector_resize_preserves_cursor_selection_and_does_not_read_api(self):
+        with TerminalSession("--once", scenario="resumed", columns=200) as session:
             session.expect("Azure DevOps build URL:")
             session.send(URL)
-            session.expect("Select stages to approve")
-            session.expect("> [ ] UAT")
-            session.send(b" \r")
+            session.expect("> [ ] UAT #2")
+            session.send(b" ")
+            marker = b"> [x] UAT #2"
+            frame = session.expect_layout(sections=2, contains=marker)
+            self.assert_stage_table(frame, [(0, marker), (3, b"can approve now: yes")])
+            wide = len(frame.splitlines()[0])
+            self.assertLess(wide, 200)
+            calls = (session.root / "calls.jsonl").read_text()
+            session.resize(40)
+            frame = session.expect_layout(40, sections=2, contains=b"> [x]")
+            self.assert_stage_table(frame, [(0, marker), (3, b"Approval UAT-new: pending")])
+            session.resize(30)
+            session.expect_layout(30, sections=2, contains=b"Stage: > [x] UAT #2")
+            session.resize(200)
+            frame = session.expect_layout(wide, sections=2, contains=marker)
+            self.assert_stage_table(frame, [(0, marker)])
+            self.assertEqual((session.root / "calls.jsonl").read_text(), calls)
+            session.send(b"\r")
             session.expect("Type 'approve'")
             session.send(b"approve\n")
             session.expect("Confirmed approval vote for UAT")
             session.finish()
             self.assertEqual([v["approvalId"] for v in session.votes()], ["UAT-new"])
+
+    def test_monitor_resize_preserves_exit_confirmation(self):
+        with TerminalSession(URL.decode().strip(), "--interval", "30", columns=200) as session:
+            session.expect_layout(contains=b"Build 123:")
+            session.send(b"q")
+            prompt = b"Are you sure you want to exit?"
+            frame = session.expect_layout(contains=prompt)
+            wide = len(frame.splitlines()[0])
+            calls = (session.root / "calls.jsonl").read_text()
+            session.resize(60)
+            session.expect_layout(60, contains=prompt)
+            session.resize(200)
+            session.expect_layout(wide, contains=prompt)
+            self.assertEqual((session.root / "calls.jsonl").read_text(), calls)
+            session.send(b"n")
+            session.request_exit()
+            session.finish()
+            self.assertEqual(session.votes(), [])
+
+    def test_loading_animates_before_stage_selection(self):
+        with TerminalSession("--once", delay_resource="builds") as session:
+            session.expect("Azure DevOps build URL:")
+            session.send(URL)
+            session.expect_loading_animation()
+            session.release_call()
+            session.expect("Select stages to approve")
+            after_loading = session.position
+            session.send(b"\x1b")
+            session.expect("Are you sure you want to exit?")
+            session.send(b"y")
+            session.finish()
+            self.assertNotIn(LOADING, session.output[after_loading:])
+            self.assertEqual(session.votes(), [])
+
+    def test_loading_finishes_before_retry_confirmation(self):
+        with TerminalSession("--retry-approval-timeouts", "--once",
+                             scenario="resumed", delay_resource="builds") as session:
+            session.expect("Azure DevOps build URL:")
+            session.send(URL)
+            session.expect_loading_animation()
+            session.release_call()
+            session.expect("Type 'retry'")
+            start = session.position
+            session.send(b"retry\n")
+            session.expect("Select stages to approve")
+            self.assertIn(LOADING, session.output[start:])
+            session.send(b"\x1b")
+            session.expect("Are you sure you want to exit?")
+            session.send(b"y")
+            session.finish()
+            self.assertEqual(session.votes(), [])
             self.assertFalse((session.root / "retries.jsonl").exists())
+
+    def test_loading_animates_in_once_and_list_modes(self):
+        for flag in ["--once", "--list-stages"]:
+            with self.subTest(flag=flag), TerminalSession(
+                    URL.decode().strip(), flag, delay_resource="builds") as session:
+                session.expect_loading_animation()
+                session.release_call()
+                session.expect("Build 123:")
+                after_loading = session.position
+                session.finish(terminal_used=False)
+                self.assertNotIn(LOADING, session.output[after_loading:])
+                self.assertEqual(session.votes(), [])
+
+    def test_loading_does_not_return_on_later_monitor_refreshes(self):
+        with TerminalSession(URL.decode().strip(), "--interval", "30",
+                             delay_resource="builds") as session:
+            session.expect_loading_animation()
+            session.release_call()
+            session.expect("Build 123:")
+            after_loading = session.position
+            session.expect("Next refresh: 30s")
+            session.delay_call("timeline")
+            session.send(b"r")
+            session.wait_for_delayed_call()
+            session.expect("Next refresh: now")
+            session.release_call()
+            session.expect("Next refresh: 30s")
+            session.request_exit()
+            session.finish()
+            self.assertNotIn(LOADING, session.output[after_loading:])
+
+    def test_initial_loading_error_clears_indicator_and_preserves_terminal(self):
+        for flags, terminal_used in [
+                (("--once",), False),
+                ((URL.decode().strip(), "--interval", "30"), True)]:
+            with self.subTest(flags=flags), TerminalSession(
+                    *flags, delay_resource="builds") as session:
+                if flags == ("--once",):
+                    session.expect("Azure DevOps build URL:")
+                    session.send(URL)
+                session.expect_loading_animation()
+                (session.root / "fail-build").write_text("fail")
+                session.release_call()
+                session.expect("Simulated initial build failure")
+                after_error = session.position
+                session.finish(expected_code=1, terminal_used=terminal_used)
+                self.assertNotIn(LOADING, session.output[after_error:])
+                self.assertEqual(session.votes(), [])
+
+    def test_redirected_loading_is_one_plain_line(self):
+        for flags in [("--once",), ("--list-stages",), ("--interval", "1")]:
+            with self.subTest(flags=flags), tempfile.TemporaryDirectory(
+                    prefix="watch-plain-") as directory:
+                root = Path(directory)
+                result = subprocess.run(
+                    [str(BINARY), URL.decode().strip(), *flags],
+                    env=fake_az_environment(root, scenario="plain-monitor"),
+                    stdin=subprocess.DEVNULL, capture_output=True, timeout=15,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr.decode())
+                self.assertEqual(result.stdout.count(LOADING), 1)
+                self.assertTrue(result.stdout.startswith(LOADING + b"\n") or
+                                result.stdout.startswith(LOADING + b"\r\n"))
+                self.assertNotIn(b"\x1b", result.stdout)
+                self.assertIn(b"Build 123:", result.stdout)
+                matches = list(re.finditer(rb"\+-[^\r\n]*?\+", result.stdout))
+                borders = [match[0] for match in matches]
+                self.assertTrue(borders)
+                per_frame = 4 if "--list-stages" in flags else 6
+                self.assertEqual(len(borders) % per_frame, 0)
+                for start in range(0, len(borders), per_frame):
+                    frame = borders[start:start + per_frame]
+                    self.assertEqual(len({len(border) for border in frame}), 1)
+                    self.assertLessEqual(len(frame[0]), 100)
+                    rendered = result.stdout[matches[start].start():matches[start + per_frame - 1].end()]
+                    self.assert_stage_table(rendered)
+                self.assertFalse((root / "votes.jsonl").exists())
+                self.assertFalse((root / "retries.jsonl").exists())
+
+    def test_resumed_not_started_pipeline_can_select_and_approve(self):
+        with TerminalSession("--once", scenario="resumed") as session:
+            session.expect("Azure DevOps build URL:")
+            session.send(URL)
+            session.expect("Select stages to approve")
+            session.expect("> [ ] UAT #2")
+            session.send(b" \r")
+            session.expect("Type 'approve'")
+            session.send(b"approve\n")
+            frame = session.expect_layout(contains=b"UAT #2")
+            self.assert_stage_table(frame, [(0, b"UAT #2"), (1, b"pending"),
+                                            (3, b"Approval UAT-new: approved")])
+            self.assertIn(b"Confirmed approval vote for UAT", frame)
+            session.finish()
+            self.assertEqual([v["approvalId"] for v in session.votes()], ["UAT-new"])
+            self.assertFalse((session.root / "retries.jsonl").exists())
+            self.assertNotIn(b"Attempt:", session.output)
+            self.assertNotIn(b"(attempt ", session.output)
+
+    def test_compact_listing_uses_inline_attempt_only_after_retry(self):
+        for scenario, label, status, approval in [
+                ("resumed", b"UAT #2", b"pending", b"Approval UAT-new: pending; can approve now: yes"),
+                ("timeout", b"UAT", b"completed/skipped", b"Approval UAT-old: timedOut; can approve now: no")]:
+            with self.subTest(scenario=scenario), TerminalSession(
+                    URL.decode().strip(), "--list-stages", scenario=scenario, columns=80) as session:
+                frame = session.expect_layout(sections=2, contains=label)
+                self.assert_stage_table(frame, [(0, label), (1, status), (2, b"UAT"), (3, approval)])
+                session.finish(terminal_used=False)
+                self.assertNotIn(b"Attempt:", session.output)
+                self.assertNotIn(b"#1", session.output)
+
+    def test_compact_monitor_has_no_empty_rows_in_narrow_terminal(self):
+        with TerminalSession(URL.decode().strip(), "--interval", "30",
+                             scenario="resumed", columns=80) as session:
+            session.expect("Next refresh: 30s")
+            frame = session.expect_layout(contains=b"UAT #2")
+            self.assert_stage_table(frame, [(0, b"UAT #2"), (1, b"pending")])
+            start = session.position
+            session.send(b"q")
+            session.expect("Are you sure you want to exit?")
+            session.send(b"y")
+            session.finish()
+            self.assertNotRegex(session.output[start:], rb"\| +\|\r?\n")
+            self.assertEqual(session.votes(), [])
 
     def test_retry_uses_empty_patch_response_and_preserves_approval_scope(self):
         with TerminalSession(URL.decode().strip(), "--retry-approval-timeouts",
@@ -428,7 +715,7 @@ class TerminalIntegrationTests(unittest.TestCase):
             session.expect("Confirmed approval vote for UAT")
             # A second cycle must not repeat a vote already submitted.
             session.send(b"r")
-            session.expect("Approval UAT-approval [UAT]: approved")
+            session.expect("Approval UAT-approval: approved")
             session.request_exit()
             session.finish()
             self.assertEqual(

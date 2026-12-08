@@ -7,18 +7,40 @@ use std::{
     sync::atomic::AtomicBool,
     time::{Duration, Instant, SystemTime},
 };
+use unicode_width::UnicodeWidthStr;
 
 use crate::{
     args::{Args, Target},
     azure::Api,
     controls::adjust_interval,
     display::{
-        format_duration, list_stages, pipeline_info, render_frame, section_with_width, timer_line,
+        StageRow, WatchDisplay, format_duration, list_stages, pipeline_info, render_frame,
+        section_with_width, sections_with_width, timer_line,
     },
     model::{Approval, Build, Record, Step, approval_stages},
     policy::Policy,
     watch::cycle,
 };
+
+fn compact(text: &str) -> String {
+    text.chars()
+        .filter(|character| !character.is_whitespace())
+        .collect()
+}
+
+fn approval_text(frame: &str) -> String {
+    compact(
+        &frame
+            .lines()
+            .filter_map(|line| {
+                line.strip_prefix("| ")?
+                    .strip_suffix(" |")?
+                    .split(" | ")
+                    .nth(3)
+            })
+            .collect::<String>(),
+    )
+}
 
 fn through(name: &str) -> Policy {
     Policy::Through(name.to_owned())
@@ -156,6 +178,148 @@ fn section_frames_wrap_long_lines_and_preserve_unicode_display_width() {
     assert!(frame.starts_with("+-- Timers "));
     assert!(frame.contains("| 12345678901234567890 |\n| 12345"));
     assert!(frame.contains("| 🟣 test"));
+}
+
+#[test]
+fn adaptive_frames_share_content_width_and_reflow_without_losing_source_data() {
+    let sections = [
+        ("Info", "Short"),
+        ("Stages", "Stage_qa #3  pending  Deployment to QA"),
+    ];
+    let wide = sections_with_width("", &sections, 200);
+    let width = wide.lines().next().unwrap().width();
+    assert_eq!(width, sections[1].1.width() + 4);
+    assert!(wide.lines().all(|line| line.width() == width));
+    let narrow = sections_with_width("", &sections, 24);
+    assert!(narrow.lines().all(|line| line.width() == 24));
+    assert_eq!(sections_with_width("", &sections, 200), wide);
+    assert!(wide.contains(sections[1].1));
+    assert!(!narrow.contains(sections[1].1));
+}
+
+#[test]
+fn adaptive_frames_wrap_long_titles_and_unicode_without_overflow_or_truncation() {
+    let title = "ExtremelyLongPipelineSectionTitle";
+    let body = "界e\u{301}🙂pipelinevalue";
+    for width in [6, 12, 20] {
+        let frame = section_with_width(title, body, width);
+        assert!(frame.lines().all(|line| line.width() == width));
+        let content: String = frame
+            .lines()
+            .filter_map(|line| {
+                line.strip_prefix("| ")
+                    .and_then(|line| line.strip_suffix(" |"))
+                    .map(str::trim_end)
+            })
+            .collect();
+        assert_eq!(content, format!("{title}{body}"));
+    }
+    for width in 0..6 {
+        let frame = section_with_width(title, "value", width);
+        assert!(frame.lines().all(|line| line.width() <= width.max(1)));
+        assert_eq!(frame.lines().collect::<String>(), format!("{title}value"));
+    }
+    assert!(section_with_width("T", "界", 1).contains('界'));
+}
+
+#[test]
+fn adaptive_selector_prefix_and_empty_sections_use_the_same_width_limit() {
+    let prefix = "Long selector instructions";
+    let sections = [("Info", ""), ("Stages", "")];
+    let wide = sections_with_width(prefix, &sections, 200);
+    assert!(wide.lines().all(|line| line.width() == prefix.width()));
+    let narrow = sections_with_width(prefix, &sections, 10);
+    assert!(narrow.lines().all(|line| line.width() <= 10));
+    assert!(narrow.starts_with("Long selec\ntor instru\nctions\n"));
+}
+
+#[test]
+fn compact_stage_rows_show_only_repeated_attempts_inline_in_monitor_and_listing() {
+    for (attempt, result, expected_label, expected_status) in [
+        (None, None, "Stage_qa", "pending"),
+        (
+            Some(1),
+            Some("succeeded"),
+            "Stage_qa",
+            "completed/succeeded",
+        ),
+        (Some(3), None, "Stage_qa #3", "pending"),
+    ] {
+        let api = Fake {
+            timeline: serde_json::from_value(json!([{
+                "id":"qa", "identifier":"Stage_qa", "name":"Deployment to QA", "type":"Stage",
+                "state":if result.is_some() {"completed"} else {"pending"},
+                "result":result, "attempt":attempt, "order":1
+            }]))
+            .unwrap(),
+            ..Fake::default()
+        };
+        let (_, display) = cycle(
+            &api,
+            &Policy::None,
+            false,
+            None,
+            false,
+            Instant::now(),
+            &mut HashSet::new(),
+            "test",
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(display.notes.is_empty());
+        assert_eq!(display.stages[0].label, expected_label);
+        assert_eq!(display.stages[0].status, expected_status);
+        let frame = display.frame_with_width(80);
+        assert!(frame.contains(expected_label));
+        assert!(frame.contains(expected_status));
+        assert!(frame.contains("Deployment to QA"));
+        assert!(frame.contains("Not loaded"));
+        let mut listing = Vec::new();
+        list_stages(&api, &mut listing).unwrap();
+        let listing = String::from_utf8(listing).unwrap();
+        assert!(listing.contains(expected_label));
+        assert!(listing.contains(expected_status));
+        assert!(listing.contains("Deployment to QA"));
+        assert!(!listing.contains("Attempt:"));
+        assert!(api.writes.borrow().is_empty());
+    }
+}
+
+#[test]
+fn controls_and_exit_messages_do_not_add_empty_framed_rows() {
+    for (escape_pending, exit_pending, stopping, message) in [
+        (true, false, false, "Press Esc again"),
+        (false, true, false, "Are you sure you want to exit?"),
+        (false, false, true, "Stopping monitoring; waiting"),
+    ] {
+        let frame = WatchDisplay {
+            info: "Pipeline: example".into(),
+            stages: vec![
+                StageRow::new(
+                    &serde_json::from_value(json!({
+                        "id":"qa", "identifier":"Stage_qa", "name":"Deployment to QA",
+                        "type":"Stage", "state":"pending", "attempt":3
+                    }))
+                    .unwrap(),
+                )
+                .unwrap(),
+            ],
+            notes: String::new(),
+            timers: "Watcher: 00:00:01 | Next refresh: 30s | Pipeline: 00:01:00".into(),
+            controls_interval: Some(30),
+            escape_pending,
+            exit_pending,
+            stopping,
+        }
+        .frame();
+        assert!(frame.contains(message));
+        assert_eq!(frame.matches("+-- ").count(), 3);
+        assert!(!frame.lines().any(|line| {
+            line.strip_prefix('|')
+                .and_then(|line| line.strip_suffix('|'))
+                .is_some_and(|body| body.trim().is_empty())
+        }));
+    }
 }
 
 #[test]
@@ -504,9 +668,14 @@ fn listing_includes_completed_approvals_and_never_writes() {
     list_stages(&api, &mut output).unwrap();
     let output = String::from_utf8(output).unwrap();
     assert_eq!(output.matches("+-- Stages & approvals ").count(), 1);
-    assert_eq!(output.matches("Approval QA-approval:").count(), 1);
-    assert!(output.contains("Approval QA-approval: pending; can approve now: no"));
-    assert!(output.contains("Approval UAT-approval: pending; can approve now: yes"));
+    let approvals = approval_text(&output);
+    assert_eq!(approvals.matches("ApprovalQA-approval:").count(), 1);
+    assert!(approvals.contains(&compact(
+        "Approval QA-approval: pending; can approve now: no"
+    )));
+    assert!(approvals.contains(&compact(
+        "Approval UAT-approval: pending; can approve now: yes"
+    )));
     assert!(output.contains("No approval records yet"));
     assert!(api.writes.borrow().is_empty());
     assert!(
@@ -525,7 +694,9 @@ fn listing_reports_no_action_on_finished_build() {
     let mut output = Vec::new();
     list_stages(&api, &mut output).unwrap();
     let output = String::from_utf8(output).unwrap();
-    assert!(output.contains("Approval PRD-approval: pending; can approve now: no"));
+    assert!(approval_text(&output).contains(&compact(
+        "Approval PRD-approval: pending; can approve now: no"
+    )));
     assert!(!output.contains("can approve now: yes"));
     assert!(api.writes.borrow().is_empty());
 }
@@ -717,9 +888,8 @@ fn resumed_not_started_build_can_approve_only_selected_current_approval() {
         .insert("QA-new".into(), "pending".into());
     list_stages(&api, &mut output).unwrap();
     assert!(
-        String::from_utf8(output)
-            .unwrap()
-            .contains("Approval QA-new: pending; can approve now: yes")
+        approval_text(&String::from_utf8(output).unwrap())
+            .contains(&compact("Approval QA-new: pending; can approve now: yes"))
     );
     api.records
         .borrow_mut()

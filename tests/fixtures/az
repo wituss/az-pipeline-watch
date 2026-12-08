@@ -28,6 +28,10 @@ if delay.exists() and not (root / "delay-started").exists():
                 sys.exit(1)
             time.sleep(0.02)
 
+if resource == "builds" and (root / "fail-build").exists():
+    print("Simulated initial build failure", file=sys.stderr)
+    sys.exit(1)
+
 if resource == "builds":
     start = root / "start-time"
     if not start.exists():
@@ -46,7 +50,7 @@ if resource == "builds":
             else "completed"
         )
         response["result"] = "succeeded" if response["status"] == "completed" else None
-        if scenario == "late-timeout" and not (root / "retries.jsonl").exists():
+        if scenario in ("late-timeout", "plain-monitor") and not (root / "retries.jsonl").exists():
             path = root / "build-count"
             build_count = int(path.read_text()) + 1 if path.exists() else 1
             path.write_text(str(build_count))

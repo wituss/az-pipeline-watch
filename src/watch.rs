@@ -8,7 +8,7 @@ use std::{
 
 use crate::{
     azure::Api,
-    display::{WatchDisplay, pipeline_info, timer_line},
+    display::{ApprovalCell, StageRow, WatchDisplay, pipeline_info, timer_line},
     model::{Build, approval_stages, can_approve},
     policy::Policy,
 };
@@ -44,7 +44,8 @@ pub(crate) fn cycle(
     output.push_str(&pipeline_info(&build));
     let mut display = WatchDisplay {
         info: output,
-        pipeline: String::new(),
+        stages: Vec::new(),
+        notes: String::new(),
         timers: timer_line(
             &build,
             watcher_started.elapsed(),
@@ -60,22 +61,11 @@ pub(crate) fn cycle(
         exit_pending: false,
         stopping: false,
     };
-    let output = &mut display.pipeline;
+    let output = &mut display.notes;
     let mut stages: Vec<_> = records.iter().filter(|r| r.kind == "Stage").collect();
     stages.sort_by_key(|r| r.order);
     for stage in stages {
-        writeln!(
-            output,
-            "  {:<24} {:<12} {:<20} {}",
-            stage.stage_id()?,
-            stage.state,
-            stage.result.as_deref().unwrap_or("-"),
-            stage.name
-        )
-        .expect("writing to a String cannot fail");
-        if let Some(attempt) = stage.attempt {
-            writeln!(output, "    Attempt: {attempt}").expect("writing to a String cannot fail");
-        }
+        display.stages.push(StageRow::new(stage)?);
     }
     if records.iter().any(|r| {
         r.state != "completed"
@@ -101,8 +91,12 @@ pub(crate) fn cycle(
             break;
         }
         let approval = api.approval(&id)?;
-        writeln!(output, "  Approval {id} [{stage}]: {}", approval.status)
-            .expect("writing to a String cannot fail");
+        let row = display
+            .stages
+            .iter_mut()
+            .find(|row| row.id == stage)
+            .context("Approval stage is missing from display")?;
+        row.approvals.record(ApprovalCell::new(&approval, None));
         if !selected_stages.contains(&stage)
             || submitted.contains(&id)
             || approval.status != "pending"
@@ -176,6 +170,7 @@ pub(crate) fn cycle(
             "Approval {id} was not confirmed after PATCH; stopping without retry"
         );
         submitted.insert(id.clone());
+        row.approvals.record(ApprovalCell::new(&verified, None));
         writeln!(
             output,
             "  Confirmed approval vote for {stage} ({id}); overall: {}",

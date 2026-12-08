@@ -3,6 +3,7 @@ mod azure;
 mod controls;
 mod display;
 mod interactive;
+mod loading;
 mod model;
 mod policy;
 mod retry;
@@ -15,7 +16,7 @@ use anyhow::{Result, ensure};
 use clap::Parser;
 use std::{
     collections::HashSet,
-    io::IsTerminal,
+    io::{IsTerminal, Write},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -27,10 +28,11 @@ use std::{
 use args::{Args, Target};
 use azure::Azure;
 use controls::{Key, TerminalInput, adjust_interval};
-use display::{WatchDisplay, format_duration, list_stages, timer_line};
+use display::{WatchDisplay, format_duration, list_stages, terminal_width, timer_line};
 use interactive::{
     confirm_retry, confirm_selection, prompt_for_url, select_stages, show_selection,
 };
+use loading::{LoadingLine, Spinner, finish_loading, with_loading};
 use policy::Policy;
 use retry::RetryState;
 use watch::cycle;
@@ -40,6 +42,8 @@ struct MonitorUi {
     display: WatchDisplay,
     interval: u64,
     last_escape: Option<Instant>,
+    loading: Option<Spinner>,
+    width: usize,
 }
 
 impl MonitorUi {
@@ -51,7 +55,9 @@ impl MonitorUi {
         next_refresh: &mut Option<Instant>,
         force_render: bool,
     ) -> Result<()> {
-        let mut changed = force_render;
+        let width = terminal_width();
+        let mut changed = force_render || width != self.width;
+        self.width = width;
         if terminal.enabled() && !stopped.load(Ordering::Relaxed) {
             if let Some(key) = terminal.read_key(Duration::ZERO)? {
                 changed = true;
@@ -122,6 +128,15 @@ impl MonitorUi {
             .last_escape
             .is_some_and(|previous| previous.elapsed() <= Duration::from_secs(1));
         let stopping = stopped.load(Ordering::Relaxed);
+        if let Some(spinner) = &self.loading {
+            let info = if stopping {
+                String::new()
+            } else {
+                spinner.text()
+            };
+            changed |= self.display.info != info;
+            self.display.info = info;
+        }
         changed |= timers != self.display.timers
             || escape_pending != self.display.escape_pending
             || stopping != self.display.stopping;
@@ -180,7 +195,13 @@ fn run() -> Result<()> {
         policy = Policy::Selected(selected);
     }
     if args.list_stages {
-        return list_stages(&api, &mut std::io::stdout().lock());
+        let output = with_loading(|| {
+            let mut output = Vec::new();
+            list_stages(&api, &mut output)?;
+            Ok(output)
+        })?;
+        std::io::stdout().lock().write_all(&output)?;
+        return Ok(());
     }
     let refresh_screen = !args.once && std::io::stdout().is_terminal();
     let terminal_input = TerminalInput::new(refresh_screen && std::io::stdin().is_terminal())?;
@@ -192,8 +213,9 @@ fn run() -> Result<()> {
     let mut ui = MonitorUi {
         build: None,
         display: WatchDisplay {
-            info: "Loading pipeline data...\n".into(),
-            pipeline: String::new(),
+            info: String::new(),
+            stages: Vec::new(),
+            notes: String::new(),
             timers: String::new(),
             controls_interval: None,
             escape_pending: false,
@@ -202,9 +224,16 @@ fn run() -> Result<()> {
         },
         interval: args.interval,
         last_escape: None,
+        loading: refresh_screen.then(Spinner::new),
+        width: terminal_width(),
     };
     while !stopped.load(Ordering::Relaxed) {
         let interval = ui.interval;
+        let mut loading_line = if ui.build.is_none() && !refresh_screen {
+            Some(LoadingLine::start()?)
+        } else {
+            None
+        };
         let result = thread::scope(|scope| -> Result<_> {
             let worker = scope.spawn(|| {
                 let retry_report = if retry_enabled && !stopped.load(Ordering::Relaxed) {
@@ -236,7 +265,7 @@ fn run() -> Result<()> {
                 )?;
                 let keep_monitoring = retry_report.as_ref().is_some_and(|r| r.keep_monitoring);
                 if let Some(report) = retry_report {
-                    display.pipeline.insert_str(0, &report.output);
+                    display.notes.insert_str(0, &report.output);
                 }
                 Ok::<_, anyhow::Error>(Some((build, display, keep_monitoring)))
             });
@@ -247,6 +276,8 @@ fn run() -> Result<()> {
                 while !worker.is_finished() {
                     if refresh_screen {
                         ui.tick(&terminal_input, &stopped, watcher_started, &mut None, false)?;
+                    } else if let Some(line) = &mut loading_line {
+                        line.tick()?;
                     }
                     thread::sleep(Duration::from_millis(100));
                 }
@@ -257,9 +288,20 @@ fn run() -> Result<()> {
             }
             let result = worker
                 .join()
-                .map_err(|_| anyhow::anyhow!("Refresh worker panicked"))?;
+                .map_err(|_| anyhow::anyhow!("Refresh worker panicked"))
+                .and_then(|result| result);
+            let cleanup = (|| {
+                if let Some(line) = &mut loading_line {
+                    line.finish()?;
+                }
+                if ui.loading.take().is_some() {
+                    ui.display.info.clear();
+                    ui.tick(&terminal_input, &stopped, watcher_started, &mut None, true)?;
+                }
+                Ok(())
+            })();
             // Always collect worker errors, including uncertain approval writes on exit.
-            let result = result?;
+            let result = finish_loading(result, cleanup)?;
             ui_result?;
             Ok(result)
         })?;

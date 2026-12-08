@@ -47,6 +47,11 @@ az-pipeline-watch 'https://dev.azure.com/ORG/PROJECT/_build/results?buildId=123'
 
 Supplying a URL without approval or retry flags is read-only. Status refreshes every
 30 seconds in place in an interactive terminal; redirected output is plain text.
+Initial data loading shows `Loading metadata pipeline...` with a rotating ASCII
+indicator, including before stage selection or retry confirmation and in
+`--once`/`--list-stages` modes. The indicator clears before the prompt or result
+and does not return on subsequent monitor refreshes. Redirected output contains
+one plain loading line without animation or terminal escape sequences.
 The status shows watcher uptime, time until the next refresh, and pipeline
 duration from Azure DevOps start/finish timestamps. Timers update live both
 between and during refreshes in a terminal, without extra API calls.
@@ -57,9 +62,23 @@ snapshot per poll. Pipeline duration is `-` when the required timestamps are
 unavailable (for example, before the run starts).
 The stage selector and status output also show the pipeline name, run number,
 source change title, triggering repository, and source commit author.
+Stages use aligned `Stage | Status | Name | Approvals` columns with headers and
+vertical separators in the monitor, listing, and selector. Each column is sized
+to its contents consistently across rows. Known approval IDs and statuses appear
+in the corresponding stage's last cell, including multiple approvals.
+Unread approvals are marked `Not loaded`; absent approval records do not mean
+approval is not required. The table uses only data already fetched by each mode,
+without extra API calls. Retried stages show only their latest attempt next to
+the stage ID, for example `Stage_qa #3`. First attempts have no suffix.
 The monitoring view separates metadata, timers, and stages/approvals into
 `Pipeline info`, `Timers`, and `Stages & approvals` frames, fitted to the terminal
-width with long lines wrapped. Timers appear below the metadata.
+using one shared width based on the visible content, capped by the window width.
+Long lines and oversized section titles wrap without truncation. Table cells
+wrap independently, keeping column separators aligned; very narrow windows use
+labeled vertical fields instead of columns. The monitor
+and stage selector reflow on window resize without fetching data again or losing
+selection. Redirected output uses the same content-based layout with a 100-column
+limit. Timers appear below the metadata.
 The title comes from the CI trigger message or the source commit's first message
 line; repository IDs are used when names are absent, as with GitHub builds.
 Source commit metadata is read using `az rest` with the existing Azure CLI login.

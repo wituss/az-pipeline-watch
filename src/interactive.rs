@@ -1,7 +1,6 @@
 use anyhow::{Result, ensure};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fmt::Write as FmtWrite,
     io::{IsTerminal, Write},
     sync::atomic::AtomicBool,
     time::Duration,
@@ -10,15 +9,18 @@ use std::{
 use crate::{
     azure::Api,
     controls::{Key, TerminalInput},
-    display::{pipeline_info, render_frame, section},
+    display::{
+        ApprovalCell, StageApprovals, StageRow, pipeline_info, render_frame, stage_sections,
+        terminal_width,
+    },
+    loading::with_loading,
     model::{Build, Record, approval_stages, can_approve},
     retry::candidates,
 };
 
 struct StageChoice {
     id: String,
-    name: String,
-    state: String,
+    row: StageRow,
     actionable_approvals: usize,
 }
 
@@ -38,11 +40,17 @@ pub(crate) fn prompt_for_url() -> Result<String> {
 
 fn stage_choices(api: &impl Api, build: &Build, records: &[Record]) -> Result<Vec<StageChoice>> {
     let mut actionable_by_stage = BTreeMap::<String, usize>::new();
+    let mut approvals_by_stage = BTreeMap::<String, StageApprovals>::new();
     for (approval_id, stage_id) in approval_stages(records, false)? {
         let approval = api.approval(&approval_id)?;
-        if approval.actionable() && can_approve(build, records, &approval_id)? {
-            *actionable_by_stage.entry(stage_id).or_default() += 1;
+        let actionable = approval.actionable() && can_approve(build, records, &approval_id)?;
+        if actionable {
+            *actionable_by_stage.entry(stage_id.clone()).or_default() += 1;
         }
+        approvals_by_stage
+            .entry(stage_id)
+            .or_default()
+            .record(ApprovalCell::new(&approval, Some(actionable)));
     }
 
     let mut stages: Vec<_> = records
@@ -54,14 +62,14 @@ fn stage_choices(api: &impl Api, build: &Build, records: &[Record]) -> Result<Ve
         .into_iter()
         .map(|record| {
             let id = record.stage_id()?.to_owned();
+            let mut row = StageRow::new(record)?;
+            row.approvals = approvals_by_stage
+                .remove(&id)
+                .unwrap_or(StageApprovals::NoRecords { active_only: true });
             Ok(StageChoice {
                 actionable_approvals: actionable_by_stage.get(&id).copied().unwrap_or_default(),
                 id,
-                name: match record.attempt {
-                    Some(attempt) => format!("{} (attempt {attempt})", record.name),
-                    None => record.name.clone(),
-                },
-                state: record.state.clone(),
+                row,
             })
         })
         .collect()
@@ -74,33 +82,19 @@ fn render_choices(
     cursor: usize,
     output: &mut impl Write,
 ) -> Result<()> {
-    let mut frame = String::from(
-        "Select stages to approve\nUp/Down move  Space select  Enter continue  q/Esc/Ctrl-C cancel\n\n",
-    );
-    frame.push_str(&section("Pipeline info", &pipeline_info(build)));
-    let mut choices = String::new();
+    let mut choices = Vec::new();
     for (index, stage) in stages.iter().enumerate() {
-        let marker = if selected.contains(&stage.id) {
-            "[x]"
-        } else {
-            "[ ]"
-        };
-        let availability = if stage.actionable_approvals == 0 {
-            "no approvals available yet".to_owned()
-        } else {
-            format!("{} approval(s) available", stage.actionable_approvals)
-        };
-        writeln!(
-            choices,
-            "{} {marker} {:<24} {:<12} {:<28} {}",
-            if index == cursor { ">" } else { " " },
-            stage.id,
-            stage.state,
-            availability,
-            stage.name
-        )?;
+        let mut row = stage.row.clone();
+        row.selection = Some((index == cursor, selected.contains(&stage.id)));
+        choices.push(row);
     }
-    frame.push_str(&section("Stages & approvals", &choices));
+    let frame = stage_sections(
+        "Select stages to approve\nUp/Down move  Space select  Enter continue  q/Esc/Ctrl-C cancel",
+        &[("Pipeline info", &pipeline_info(build))],
+        &choices,
+        "",
+        terminal_width(),
+    );
     render_frame(output, &frame, true)?;
     Ok(())
 }
@@ -109,18 +103,21 @@ pub(crate) fn select_stages(
     api: &impl Api,
     retry_enabled: bool,
 ) -> Result<Option<BTreeSet<String>>> {
-    let build = api.build()?;
-    let records = api.timeline()?;
-    ensure!(
-        matches!(build.status.as_str(), "inProgress" | "notStarted")
-            || (retry_enabled
-                && !candidates(api, &build, &records, &AtomicBool::new(false))?.is_empty()),
-        "Build {} is {}; no active run or authorized approval-timeout retry is available",
-        build.id,
-        build.status
-    );
-    let stages = stage_choices(api, &build, &records)?;
-    ensure!(!stages.is_empty(), "Build timeline contains no stages");
+    let (build, stages) = with_loading(|| {
+        let build = api.build()?;
+        let records = api.timeline()?;
+        ensure!(
+            matches!(build.status.as_str(), "inProgress" | "notStarted")
+                || (retry_enabled
+                    && !candidates(api, &build, &records, &AtomicBool::new(false))?.is_empty()),
+            "Build {} is {}; no active run or authorized approval-timeout retry is available",
+            build.id,
+            build.status
+        );
+        let stages = stage_choices(api, &build, &records)?;
+        ensure!(!stages.is_empty(), "Build timeline contains no stages");
+        Ok((build, stages))
+    })?;
 
     let terminal = TerminalInput::new(true)?;
     let mut selected = BTreeSet::new();
@@ -128,7 +125,8 @@ pub(crate) fn select_stages(
         .iter()
         .position(|stage| stage.actionable_approvals > 0)
         .unwrap_or(0);
-    loop {
+    'selection: loop {
+        let width = terminal_width();
         render_choices(
             &build,
             &stages,
@@ -139,6 +137,9 @@ pub(crate) fn select_stages(
         let key = loop {
             if let Some(key) = terminal.read_key(Duration::from_millis(100))? {
                 break key;
+            }
+            if terminal_width() != width {
+                continue 'selection;
             }
         };
         match key {
@@ -183,14 +184,16 @@ fn confirm_approval(input: &mut impl std::io::BufRead, output: &mut impl Write) 
 }
 
 pub(crate) fn confirm_retry(api: &impl Api, limit: u64) -> Result<bool> {
-    let build = api.build()?;
-    let records = api.timeline()?;
+    let planned = with_loading(|| {
+        let build = api.build()?;
+        let records = api.timeline()?;
+        candidates(api, &build, &records, &AtomicBool::new(false))
+    })?;
     println!(
         "Retry ALL stages whose approvals time out, INCLUDING PRODUCTION.\n\
          This authorizes current and future approval-timeout retries in this session,\n\
          up to {limit} per stage, independently of the selected approval scope."
     );
-    let planned = candidates(api, &build, &records, &AtomicBool::new(false))?;
     if planned.is_empty() {
         println!("No approval-timeout retries available yet.");
     }
@@ -292,6 +295,37 @@ mod tests {
         assert_eq!(choices[0].actionable_approvals, 0);
         assert_eq!(choices[1].id, "QA");
         assert_eq!(choices[1].actionable_approvals, 1);
+    }
+
+    #[test]
+    fn compact_selector_labels_preserve_ids_and_remove_empty_header_line() {
+        let records: Vec<Record> = serde_json::from_value(json!([
+            {"id":"build","identifier":"Build","name":"Build","type":"Stage","state":"completed","order":1},
+            {"id":"dev","identifier":"Dev","name":"Dev","type":"Stage","state":"completed","order":2,"attempt":1},
+            {"id":"qa","identifier":"Stage_qa","name":"Deployment to QA","type":"Stage","state":"pending","order":3,"attempt":3}
+        ])).unwrap();
+        let build = serde_json::from_value(json!({"id":42,"status":"inProgress"})).unwrap();
+        let choices = stage_choices(&FakeApi, &build, &records).unwrap();
+        let mut output = Vec::new();
+        render_choices(
+            &build,
+            &choices,
+            &BTreeSet::from(["Stage_qa".into()]),
+            2,
+            &mut output,
+        )
+        .unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("> [x] Stage_qa #3"));
+        assert!(output.contains(" | Status"));
+        assert!(output.contains(" | Name"));
+        assert!(output.contains(" | Approvals"));
+        assert!(output.contains("Deployment to QA"));
+        assert!(output.contains("No active approval records"));
+        assert!(!output.contains("#1"));
+        assert!(!output.contains("(attempt"));
+        assert!(output.contains("q/Esc/Ctrl-C cancel\n+-- Pipeline info "));
+        assert_eq!(choices[2].id, "Stage_qa");
     }
 
     struct FakeApi;
