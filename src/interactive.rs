@@ -3,6 +3,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write as FmtWrite,
     io::{IsTerminal, Write},
+    sync::atomic::AtomicBool,
     time::Duration,
 };
 
@@ -10,7 +11,8 @@ use crate::{
     azure::Api,
     controls::{Key, TerminalInput},
     display::{pipeline_info, render_frame, section},
-    model::{Build, Record, approval_stages},
+    model::{Build, Record, approval_stages, can_approve},
+    retry::candidates,
 };
 
 struct StageChoice {
@@ -34,11 +36,11 @@ pub(crate) fn prompt_for_url() -> Result<String> {
     Ok(url)
 }
 
-fn stage_choices(api: &impl Api, records: &[Record]) -> Result<Vec<StageChoice>> {
+fn stage_choices(api: &impl Api, build: &Build, records: &[Record]) -> Result<Vec<StageChoice>> {
     let mut actionable_by_stage = BTreeMap::<String, usize>::new();
     for (approval_id, stage_id) in approval_stages(records, false)? {
         let approval = api.approval(&approval_id)?;
-        if approval.status == "pending" && approval.actionable() {
+        if approval.actionable() && can_approve(build, records, &approval_id)? {
             *actionable_by_stage.entry(stage_id).or_default() += 1;
         }
     }
@@ -55,7 +57,10 @@ fn stage_choices(api: &impl Api, records: &[Record]) -> Result<Vec<StageChoice>>
             Ok(StageChoice {
                 actionable_approvals: actionable_by_stage.get(&id).copied().unwrap_or_default(),
                 id,
-                name: record.name.clone(),
+                name: match record.attempt {
+                    Some(attempt) => format!("{} (attempt {attempt})", record.name),
+                    None => record.name.clone(),
+                },
                 state: record.state.clone(),
             })
         })
@@ -100,16 +105,21 @@ fn render_choices(
     Ok(())
 }
 
-pub(crate) fn select_stages(api: &impl Api) -> Result<Option<BTreeSet<String>>> {
+pub(crate) fn select_stages(
+    api: &impl Api,
+    retry_enabled: bool,
+) -> Result<Option<BTreeSet<String>>> {
     let build = api.build()?;
+    let records = api.timeline()?;
     ensure!(
-        build.status == "inProgress",
-        "Build {} is {}; interactive approvals require an in-progress build",
+        matches!(build.status.as_str(), "inProgress" | "notStarted")
+            || (retry_enabled
+                && !candidates(api, &build, &records, &AtomicBool::new(false))?.is_empty()),
+        "Build {} is {}; no active run or authorized approval-timeout retry is available",
         build.id,
         build.status
     );
-    let records = api.timeline()?;
-    let stages = stage_choices(api, &records)?;
+    let stages = stage_choices(api, &build, &records)?;
     ensure!(!stages.is_empty(), "Build timeline contains no stages");
 
     let terminal = TerminalInput::new(true)?;
@@ -169,17 +179,49 @@ pub(crate) fn confirm_selection(selected: &BTreeSet<String>) -> Result<bool> {
 }
 
 fn confirm_approval(input: &mut impl std::io::BufRead, output: &mut impl Write) -> Result<bool> {
+    confirm_token(input, output, "approve", "submit these approvals")
+}
+
+pub(crate) fn confirm_retry(api: &impl Api, limit: u64) -> Result<bool> {
+    let build = api.build()?;
+    let records = api.timeline()?;
+    println!(
+        "Retry ALL stages whose approvals time out, INCLUDING PRODUCTION.\n\
+         This authorizes current and future approval-timeout retries in this session,\n\
+         up to {limit} per stage, independently of the selected approval scope."
+    );
+    let planned = candidates(api, &build, &records, &AtomicBool::new(false))?;
+    if planned.is_empty() {
+        println!("No approval-timeout retries available yet.");
+    }
+    for candidate in planned {
+        println!("  Retry candidate: {}", candidate.stage);
+    }
+    confirm_token(
+        &mut std::io::stdin().lock(),
+        &mut std::io::stdout().lock(),
+        "retry",
+        "authorize these retries (not approvals)",
+    )
+}
+
+fn confirm_token(
+    input: &mut impl std::io::BufRead,
+    output: &mut impl Write,
+    token: &str,
+    action: &str,
+) -> Result<bool> {
     loop {
         write!(
             output,
-            "Type 'approve' to submit these approvals, or anything else to cancel: "
+            "Type '{token}' to {action}, or anything else to cancel: "
         )?;
         output.flush()?;
         let mut response = String::new();
         if input.read_line(&mut response)? == 0 {
             return Ok(false);
         }
-        if is_approval_confirmation(&response) {
+        if response.trim().eq_ignore_ascii_case(token) {
             return Ok(true);
         }
         loop {
@@ -198,10 +240,6 @@ fn confirm_approval(input: &mut impl std::io::BufRead, output: &mut impl Write) 
     }
 }
 
-fn is_approval_confirmation(response: &str) -> bool {
-    response.trim().eq_ignore_ascii_case("approve")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -209,9 +247,18 @@ mod tests {
 
     #[test]
     fn approval_confirmation_requires_explicit_approval_token() {
-        assert!(is_approval_confirmation(" approve \n"));
-        assert!(!is_approval_confirmation("yes"));
-        assert!(!is_approval_confirmation(""));
+        assert!(confirm_approval(&mut " approve \n".as_bytes(), &mut Vec::new()).unwrap());
+        assert!(!confirm_approval(&mut "yes\nyes\n".as_bytes(), &mut Vec::new()).unwrap());
+        assert!(!confirm_approval(&mut "".as_bytes(), &mut Vec::new()).unwrap());
+        assert!(
+            !confirm_token(
+                &mut "approve\nyes\n".as_bytes(),
+                &mut Vec::new(),
+                "retry",
+                "retry"
+            )
+            .unwrap()
+        );
     }
 
     #[test]
@@ -239,7 +286,8 @@ mod tests {
             {"id":"build-approval","parentId":"build-check","name":"Approval","type":"Checkpoint.Approval","state":"inProgress"}
         ]))
         .unwrap();
-        let choices = stage_choices(&FakeApi, &records).unwrap();
+        let build = serde_json::from_value(json!({"id":42,"status":"inProgress"})).unwrap();
+        let choices = stage_choices(&FakeApi, &build, &records).unwrap();
         assert_eq!(choices[0].id, "Build");
         assert_eq!(choices[0].actionable_approvals, 0);
         assert_eq!(choices[1].id, "QA");
@@ -267,6 +315,10 @@ mod tests {
         }
 
         fn approve(&self, _id: &str, _comment: &str) -> Result<()> {
+            unreachable!()
+        }
+
+        fn retry_stage(&self, _stage: &str) -> Result<()> {
             unreachable!()
         }
     }

@@ -11,7 +11,7 @@ use std::{
 
 use crate::{
     azure::Api,
-    model::{Build, approval_stages},
+    model::{Build, approval_stages, can_approve},
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -42,7 +42,7 @@ impl WatchDisplay {
             timers.push_str("\nAre you sure you want to exit? [y/N]: \n");
         }
         if self.stopping {
-            timers.push_str("\nStopping monitoring; waiting for the current Azure operation and any approval verification.\n");
+            timers.push_str("\nStopping monitoring; waiting for the current Azure operation and any approval or retry verification.\n");
         }
         let frame = format!(
             "{}{}{}",
@@ -80,6 +80,9 @@ pub(crate) fn list_stages(api: &impl Api, output: &mut impl Write) -> Result<()>
             stage.result.as_deref().unwrap_or("-"),
             stage.name
         )?;
+        if let Some(attempt) = stage.attempt {
+            writeln!(pipeline, "  Attempt: {attempt}")?;
+        }
         let mut found = false;
         for (id, _) in approvals.iter().filter(|(_, owner)| owner.as_str() == name) {
             found = true;
@@ -88,10 +91,7 @@ pub(crate) fn list_stages(api: &impl Api, output: &mut impl Write) -> Result<()>
                 pipeline,
                 "  Approval {id}: {}; can approve now: {}",
                 approval.status,
-                if build.status == "inProgress"
-                    && stage.state != "completed"
-                    && approval.actionable()
-                {
+                if can_approve(&build, &records, id)? && approval.actionable() {
                     "yes"
                 } else {
                     "no"

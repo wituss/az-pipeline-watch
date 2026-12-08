@@ -5,6 +5,7 @@ mod display;
 mod interactive;
 mod model;
 mod policy;
+mod retry;
 mod watch;
 
 #[cfg(test)]
@@ -27,8 +28,11 @@ use args::{Args, Target};
 use azure::Azure;
 use controls::{Key, TerminalInput, adjust_interval};
 use display::{WatchDisplay, format_duration, list_stages, timer_line};
-use interactive::{confirm_selection, prompt_for_url, select_stages, show_selection};
+use interactive::{
+    confirm_retry, confirm_selection, prompt_for_url, select_stages, show_selection,
+};
 use policy::Policy;
+use retry::RetryState;
 use watch::cycle;
 
 struct MonitorUi {
@@ -154,8 +158,16 @@ fn run() -> Result<()> {
         std::process::id(),
         SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
     );
+    let retry_limit = args.max_stage_retries.unwrap_or(1);
+    let mut retry_enabled = args.retry_approval_timeouts;
     if interactive {
-        let Some(selected) = select_stages(&api)? else {
+        if retry_enabled {
+            retry_enabled = confirm_retry(&api, retry_limit)?;
+            if !retry_enabled {
+                println!("Automatic retry disabled.");
+            }
+        }
+        let Some(selected) = select_stages(&api, retry_enabled)? else {
             println!("Selection cancelled.");
             return Ok(());
         };
@@ -176,6 +188,7 @@ fn run() -> Result<()> {
     let signal = Arc::clone(&stopped);
     ctrlc::set_handler(move || signal.store(true, Ordering::Relaxed))?;
     let mut submitted = HashSet::new();
+    let mut retries = RetryState::default();
     let mut ui = MonitorUi {
         build: None,
         display: WatchDisplay {
@@ -192,9 +205,25 @@ fn run() -> Result<()> {
     };
     while !stopped.load(Ordering::Relaxed) {
         let interval = ui.interval;
-        let (build, mut display) = thread::scope(|scope| -> Result<_> {
+        let result = thread::scope(|scope| -> Result<_> {
             let worker = scope.spawn(|| {
-                cycle(
+                let retry_report = if retry_enabled && !stopped.load(Ordering::Relaxed) {
+                    // Invalid approval scope must fail before any retry writes.
+                    policy.selected_stages(&azure::Api::timeline(&api)?)?;
+                    Some(retries.process(
+                        &api,
+                        retry_limit,
+                        args.dry_run,
+                        Duration::from_secs(args.request_timeout),
+                        &stopped,
+                    )?)
+                } else {
+                    None
+                };
+                if stopped.load(Ordering::Relaxed) {
+                    return Ok(None);
+                }
+                let (build, mut display) = cycle(
                     &api,
                     &policy,
                     args.dry_run,
@@ -204,7 +233,12 @@ fn run() -> Result<()> {
                     &mut submitted,
                     &session,
                     &stopped,
-                )
+                )?;
+                let keep_monitoring = retry_report.as_ref().is_some_and(|r| r.keep_monitoring);
+                if let Some(report) = retry_report {
+                    display.pipeline.insert_str(0, &report.output);
+                }
+                Ok::<_, anyhow::Error>(Some((build, display, keep_monitoring)))
             });
             let ui_result = (|| -> Result<()> {
                 if refresh_screen {
@@ -229,6 +263,9 @@ fn run() -> Result<()> {
             ui_result?;
             Ok(result)
         })?;
+        let Some((build, mut display, keep_monitoring)) = result else {
+            break;
+        };
         display.controls_interval = show_controls.then_some(ui.interval);
         display.exit_pending = ui.display.exit_pending;
         display.escape_pending = ui.display.escape_pending;
@@ -240,7 +277,7 @@ fn run() -> Result<()> {
             SystemTime::now(),
         )?;
         display.render(refresh_screen)?;
-        if build.status == "completed" {
+        if build.status == "completed" && !keep_monitoring {
             ensure!(
                 matches!(
                     build.result.as_deref(),

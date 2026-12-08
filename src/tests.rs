@@ -1,4 +1,4 @@
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use serde_json::json;
 use std::{
@@ -326,17 +326,7 @@ impl Api for Fake {
     }
 
     fn timeline(&self) -> Result<Vec<Record>> {
-        // Use the same deserializer as the real API without making production types Clone.
-        let value = json!(
-            self.timeline
-                .iter()
-                .map(|r| json!({
-                    "id": r.id, "parentId": r.parent_id, "identifier": r.identifier,
-                    "name": r.name, "type": r.kind, "state": r.state, "order": r.order
-                }))
-                .collect::<Vec<_>>()
-        );
-        Ok(serde_json::from_value(value)?)
+        Ok(self.timeline.clone())
     }
 
     fn approval(&self, id: &str) -> Result<Approval> {
@@ -368,6 +358,10 @@ impl Api for Fake {
         );
         self.writes.borrow_mut().insert(id.into(), comment.into());
         Ok(())
+    }
+
+    fn retry_stage(&self, _stage: &str) -> Result<()> {
+        anyhow::bail!("Unexpected retry")
     }
 }
 
@@ -534,4 +528,471 @@ fn listing_reports_no_action_on_finished_build() {
     assert!(output.contains("Approval PRD-approval: pending; can approve now: no"));
     assert!(!output.contains("can approve now: yes"));
     assert!(api.writes.borrow().is_empty());
+}
+
+struct RetryFake {
+    records: RefCell<Vec<Record>>,
+    status: RefCell<String>,
+    approvals: RefCell<BTreeMap<String, String>>,
+    retries: RefCell<Vec<String>>,
+    votes: RefCell<Vec<String>>,
+    fail_write: bool,
+    confirm: bool,
+    delay_reads: std::cell::Cell<u64>,
+    cascade: bool,
+}
+
+impl RetryFake {
+    fn new() -> Self {
+        let mut values = Vec::new();
+        let mut approvals = BTreeMap::new();
+        for (order, stage) in ["QA", "UAT", "PRD"].iter().enumerate() {
+            values.extend([
+                json!({"id":stage,"identifier":stage,"name":stage,"type":"Stage",
+                    "state":"completed","result":"skipped","attempt":1,"order":order}),
+                json!({"id":format!("{stage}-check"),"parentId":stage,"name":"Checkpoint",
+                    "type":"Checkpoint","state":"completed","result":"skipped","attempt":1}),
+                json!({"id":format!("{stage}-old"),"parentId":format!("{stage}-check"),
+                    "name":"Approval","type":"Checkpoint.Approval","state":"completed","attempt":1})
+            ]);
+            approvals.insert(format!("{stage}-old"), "timedOut".into());
+        }
+        Self {
+            records: RefCell::new(serde_json::from_value(json!(values)).unwrap()),
+            status: RefCell::new("completed".into()),
+            approvals: RefCell::new(approvals),
+            retries: RefCell::new(Vec::new()),
+            votes: RefCell::new(Vec::new()),
+            fail_write: false,
+            confirm: true,
+            delay_reads: std::cell::Cell::new(0),
+            cascade: false,
+        }
+    }
+
+    fn resume(&self, stage: &str) {
+        let mut records = self.records.borrow_mut();
+        for record in records.iter_mut().filter(|r| {
+            r.identifier.as_deref() == Some(stage)
+                || r.parent_id.as_deref() == Some(stage)
+                || r.id.starts_with(&format!("{stage}-"))
+        }) {
+            record.state = if record.kind == "Stage" {
+                "pending"
+            } else {
+                "inProgress"
+            }
+            .into();
+            record.result = None;
+            if record.kind == "Stage" {
+                record.attempt = Some(record.attempt.unwrap() + 1);
+            } else if record.kind == "Checkpoint.Approval" {
+                record.id = format!("{stage}-new");
+                self.approvals
+                    .borrow_mut()
+                    .insert(record.id.clone(), "pending".into());
+            }
+        }
+        *self.status.borrow_mut() = "notStarted".into();
+    }
+
+    fn process(
+        &self,
+        state: &mut crate::retry::RetryState,
+        dry_run: bool,
+    ) -> Result<crate::retry::RetryReport> {
+        state.process(
+            self,
+            1,
+            dry_run,
+            Duration::from_secs(1),
+            &AtomicBool::new(false),
+        )
+    }
+}
+
+impl Api for RetryFake {
+    fn build(&self) -> Result<Build> {
+        Ok(serde_json::from_value(json!({
+            "id":42,"status":*self.status.borrow(),
+            "result":if self.status.borrow().as_str() == "completed" {Some("succeeded")} else {None}
+        }))?)
+    }
+
+    fn timeline(&self) -> Result<Vec<Record>> {
+        let delay = self.delay_reads.get();
+        if delay > 0 && !self.retries.borrow().is_empty() {
+            self.delay_reads.set(delay - 1);
+            if delay == 1 {
+                self.resume(self.retries.borrow().last().unwrap());
+            }
+        }
+        Ok(self.records.borrow().clone())
+    }
+
+    fn approval(&self, id: &str) -> Result<Approval> {
+        Ok(serde_json::from_value(json!({
+            "id":id,"status":self.approvals.borrow().get(id).context("Unknown approval")?,
+            "permissions":"view, update"
+        }))?)
+    }
+
+    fn approve(&self, id: &str, _comment: &str) -> Result<()> {
+        self.votes.borrow_mut().push(id.into());
+        self.approvals
+            .borrow_mut()
+            .insert(id.into(), "approved".into());
+        Ok(())
+    }
+
+    fn retry_stage(&self, stage: &str) -> Result<()> {
+        self.retries.borrow_mut().push(stage.into());
+        ensure!(!self.fail_write, "simulated uncertain retry write");
+        if self.confirm && self.delay_reads.get() == 0 {
+            self.resume(stage);
+            if self.cascade {
+                for other in ["QA", "UAT", "PRD"] {
+                    if other != stage {
+                        self.resume(other);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn retry_flags_require_explicit_scope_and_positive_limit() {
+    for flags in [
+        vec!["watch", "--max-stage-retries", "2"],
+        vec![
+            "watch",
+            "--retry-approval-timeouts",
+            "--max-stage-retries",
+            "0",
+        ],
+        vec!["watch", "--retry-approval-timeouts", "--list-stages"],
+    ] {
+        assert!(Args::try_parse_from(flags).is_err());
+    }
+    let args = Args::try_parse_from([
+        "watch",
+        "--retry-approval-timeouts",
+        "--max-stage-retries",
+        "2",
+    ])
+    .unwrap();
+    assert!(matches!(Policy::from_args(&args), Policy::None));
+    assert_eq!(args.max_stage_retries, Some(2));
+    assert!(
+        !Args::try_parse_from(["watch"])
+            .unwrap()
+            .retry_approval_timeouts
+    );
+}
+
+#[test]
+fn resumed_not_started_build_can_approve_only_selected_current_approval() {
+    let api = RetryFake::new();
+    api.resume("QA");
+    let mut submitted = HashSet::new();
+    cycle(
+        &api,
+        &Policy::Selected(BTreeSet::from(["QA".into()])),
+        false,
+        None,
+        false,
+        Instant::now(),
+        &mut submitted,
+        "test",
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(*api.votes.borrow(), ["QA-new"]);
+    assert!(api.retries.borrow().is_empty());
+    let mut output = Vec::new();
+    api.approvals
+        .borrow_mut()
+        .insert("QA-new".into(), "pending".into());
+    list_stages(&api, &mut output).unwrap();
+    assert!(
+        String::from_utf8(output)
+            .unwrap()
+            .contains("Approval QA-new: pending; can approve now: yes")
+    );
+    api.records
+        .borrow_mut()
+        .iter_mut()
+        .find(|r| r.id == "QA")
+        .unwrap()
+        .attempt = Some(1);
+    assert!(
+        !crate::model::can_approve(&api.build().unwrap(), &api.timeline().unwrap(), "QA-new")
+            .unwrap()
+    );
+}
+
+#[test]
+fn successful_build_with_timed_out_approvals_retries_in_order_without_approving() {
+    let api = RetryFake::new();
+    let mut state = crate::retry::RetryState::default();
+    let report = api.process(&mut state, false).unwrap();
+    assert_eq!(*api.retries.borrow(), ["QA", "UAT", "PRD"]);
+    assert!(report.output.contains("Confirmed new attempt for QA"));
+    assert!(api.votes.borrow().is_empty());
+    api.process(&mut state, false).unwrap();
+    assert_eq!(api.retries.borrow().len(), 3);
+    cycle(
+        &api,
+        &through("QA"),
+        false,
+        None,
+        false,
+        Instant::now(),
+        &mut HashSet::new(),
+        "test",
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(*api.votes.borrow(), ["QA-new"]);
+}
+
+#[test]
+fn retry_dry_run_and_stopping_never_write() {
+    let api = RetryFake::new();
+    let report = api
+        .process(&mut crate::retry::RetryState::default(), true)
+        .unwrap();
+    assert!(report.output.contains("DRY RUN: would retry PRD"));
+    assert!(api.retries.borrow().is_empty());
+    crate::retry::RetryState::default()
+        .process(&api, 1, false, Duration::ZERO, &AtomicBool::new(true))
+        .unwrap();
+    assert!(api.retries.borrow().is_empty());
+}
+
+#[test]
+fn retries_revalidate_downstream_after_cascading_resume() {
+    let api = RetryFake {
+        cascade: true,
+        ..RetryFake::new()
+    };
+    api.process(&mut crate::retry::RetryState::default(), false)
+        .unwrap();
+    assert_eq!(*api.retries.borrow(), ["QA"]);
+}
+
+#[test]
+fn retry_waits_for_new_attempt_and_never_repeats_uncertain_writes() {
+    let api = RetryFake::new();
+    api.delay_reads.set(2);
+    api.process(&mut crate::retry::RetryState::default(), false)
+        .unwrap();
+    assert_eq!(api.retries.borrow().len(), 3);
+    for fail_write in [true, false] {
+        let api = RetryFake {
+            fail_write,
+            confirm: false,
+            ..RetryFake::new()
+        };
+        let mut state = crate::retry::RetryState::default();
+        assert!(
+            state
+                .process(&api, 1, false, Duration::ZERO, &AtomicBool::new(false))
+                .is_err()
+        );
+        assert!(api.process(&mut state, false).is_err());
+        assert_eq!(*api.retries.borrow(), ["QA"]);
+    }
+}
+
+#[test]
+fn retry_limit_stops_repeated_timeouts_even_when_build_succeeded() {
+    let api = RetryFake::new();
+    let mut state = crate::retry::RetryState::default();
+    api.process(&mut state, false).unwrap();
+    *api.status.borrow_mut() = "completed".into();
+    for record in api.records.borrow_mut().iter_mut() {
+        record.state = "completed".into();
+        record.result = Some("skipped".into());
+    }
+    for status in api.approvals.borrow_mut().values_mut() {
+        *status = "timedOut".into();
+    }
+    assert!(
+        api.process(&mut state, false)
+            .unwrap_err()
+            .to_string()
+            .contains("limit")
+    );
+    state
+        .process(
+            &api,
+            2,
+            false,
+            Duration::from_secs(1),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+    assert_eq!(api.retries.borrow().len(), 6);
+}
+
+#[test]
+fn only_own_timeout_qualifies_and_failed_tasks_block_retry() {
+    let api = RetryFake::new();
+    api.approvals
+        .borrow_mut()
+        .insert("QA-old".into(), "rejected".into());
+    api.approvals
+        .borrow_mut()
+        .insert("UAT-old".into(), "canceled".into());
+    api.records.borrow_mut().push(serde_json::from_value(json!({
+        "id":"task","parentId":"PRD","name":"Failed deployment","type":"Task","state":"completed","result":"failed"
+    })).unwrap());
+    assert!(
+        crate::retry::candidates(
+            &api,
+            &api.build().unwrap(),
+            &api.timeline().unwrap(),
+            &AtomicBool::new(false)
+        )
+        .unwrap()
+        .is_empty()
+    );
+    api.records.borrow_mut().retain(|r| r.id != "task");
+    api.records
+        .borrow_mut()
+        .iter_mut()
+        .find(|r| r.id == "PRD")
+        .unwrap()
+        .attempt = None;
+    assert!(
+        api.process(&mut crate::retry::RetryState::default(), false)
+            .is_err()
+    );
+    assert!(api.retries.borrow().is_empty());
+}
+
+struct RacingApi {
+    inner: RetryFake,
+    reads: std::cell::Cell<u64>,
+}
+
+impl Api for RacingApi {
+    fn build(&self) -> Result<Build> {
+        self.inner.build()
+    }
+
+    fn timeline(&self) -> Result<Vec<Record>> {
+        self.reads.set(self.reads.get() + 1);
+        if self.reads.get() == 2 {
+            self.inner.resume("QA");
+        }
+        self.inner.timeline()
+    }
+
+    fn approval(&self, id: &str) -> Result<Approval> {
+        self.inner.approval(id)
+    }
+
+    fn approve(&self, id: &str, comment: &str) -> Result<()> {
+        self.inner.approve(id, comment)
+    }
+
+    fn retry_stage(&self, stage: &str) -> Result<()> {
+        self.inner.retry_stage(stage)
+    }
+}
+
+#[test]
+fn concurrent_resume_prevents_stale_retry_and_approval_writes() {
+    let api = RacingApi {
+        inner: RetryFake::new(),
+        reads: std::cell::Cell::new(0),
+    };
+    crate::retry::RetryState::default()
+        .process(
+            &api,
+            1,
+            false,
+            Duration::from_secs(1),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+    assert_eq!(*api.inner.retries.borrow(), ["UAT", "PRD"]);
+
+    let api = RacingApi {
+        inner: RetryFake::new(),
+        reads: std::cell::Cell::new(0),
+    };
+    api.inner.resume("QA");
+    cycle(
+        &api,
+        &through("QA"),
+        false,
+        None,
+        false,
+        Instant::now(),
+        &mut HashSet::new(),
+        "test",
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert!(api.inner.votes.borrow().is_empty());
+}
+
+#[test]
+fn completed_checkpoint_and_cancelling_build_cannot_authorize_approval() {
+    let api = RetryFake::new();
+    api.resume("QA");
+    for status in ["cancelling", "completed", "postponed"] {
+        *api.status.borrow_mut() = status.into();
+        assert!(
+            !crate::model::can_approve(&api.build().unwrap(), &api.timeline().unwrap(), "QA-new")
+                .unwrap()
+        );
+    }
+    *api.status.borrow_mut() = "inProgress".into();
+    api.records
+        .borrow_mut()
+        .iter_mut()
+        .find(|r| r.id == "QA-check")
+        .unwrap()
+        .state = "completed".into();
+    assert!(
+        !crate::model::can_approve(&api.build().unwrap(), &api.timeline().unwrap(), "QA-new")
+            .unwrap()
+    );
+}
+
+#[test]
+fn mixed_rejected_and_timed_out_approvals_do_not_retry() {
+    let api = RetryFake::new();
+    api.records.borrow_mut().push(
+        serde_json::from_value(json!({
+            "id":"QA-rejected","parentId":"QA-check","name":"Approval","type":"Checkpoint.Approval",
+            "state":"completed"
+        }))
+        .unwrap(),
+    );
+    api.approvals
+        .borrow_mut()
+        .insert("QA-rejected".into(), "rejected".into());
+    api.process(&mut crate::retry::RetryState::default(), false)
+        .unwrap();
+    assert_eq!(*api.retries.borrow(), ["UAT", "PRD"]);
+}
+
+#[test]
+fn active_scan_requires_another_cycle_before_finishing_a_later_completed_snapshot() {
+    let api = RetryFake::new();
+    for stage in ["QA", "UAT", "PRD"] {
+        api.resume(stage);
+    }
+    let report = api
+        .process(&mut crate::retry::RetryState::default(), false)
+        .unwrap();
+    assert!(report.keep_monitoring);
+    assert!(api.retries.borrow().is_empty());
 }

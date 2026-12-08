@@ -33,7 +33,7 @@ URL = b"https://dev.azure.com/org/project/_build/results?buildId=123\n"
 
 
 class TerminalSession:
-    def __init__(self, *flags, api_error=False, delay_resource=None):
+    def __init__(self, *flags, api_error=False, delay_resource=None, scenario=None):
         self.directory = tempfile.TemporaryDirectory(prefix="watch-integration-")
         self.root = Path(self.directory.name)
         if delay_resource:
@@ -51,6 +51,7 @@ class TerminalSession:
                    WATCH_TEST_STATE=str(self.root),
                    WATCH_TEST_PYTHON=sys.executable,
                    WATCH_TEST_AZ_SCRIPT=str(fixture),
+                   WATCH_TEST_SCENARIO=scenario or "",
                    WATCH_TEST_API_ERROR="1" if api_error else "0")
         if os.name == "nt":
             self.process = PtyProcess.spawn(
@@ -146,7 +147,7 @@ class TerminalSession:
         if not autoapprove:
             self.expect("Type 'approve'")
 
-    def finish(self, expected_code=0):
+    def finish(self, expected_code=0, terminal_used=True):
         deadline = time.monotonic() + 15
         while self.alive() and time.monotonic() < deadline:
             self.read()
@@ -159,7 +160,7 @@ class TerminalSession:
             raise AssertionError(self.output.decode(errors="replace"))
         if os.name != "nt" and termios.tcgetattr(self.slave) != self.settings:
             raise AssertionError("Terminal settings were not restored")
-        if b"\x1b[?25l" not in self.output or b"\x1b[?25h" not in self.output:
+        if terminal_used and (b"\x1b[?25l" not in self.output or b"\x1b[?25h" not in self.output):
             raise AssertionError("Cursor was not hidden and restored")
 
     def votes(self):
@@ -186,6 +187,120 @@ class TerminalSession:
 
 
 class TerminalIntegrationTests(unittest.TestCase):
+    def test_resumed_not_started_pipeline_can_select_and_approve(self):
+        with TerminalSession("--once", scenario="resumed") as session:
+            session.expect("Azure DevOps build URL:")
+            session.send(URL)
+            session.expect("Select stages to approve")
+            session.expect("> [ ] UAT")
+            session.send(b" \r")
+            session.expect("Type 'approve'")
+            session.send(b"approve\n")
+            session.expect("Confirmed approval vote for UAT")
+            session.finish()
+            self.assertEqual([v["approvalId"] for v in session.votes()], ["UAT-new"])
+            self.assertFalse((session.root / "retries.jsonl").exists())
+
+    def test_retry_uses_empty_patch_response_and_preserves_approval_scope(self):
+        with TerminalSession(URL.decode().strip(), "--retry-approval-timeouts",
+                             "--approve-through", "UAT", "--once",
+                             scenario="timeout") as session:
+            session.expect("Confirmed new attempt for UAT")
+            session.expect("Confirmed new attempt for PRD")
+            session.expect("Confirmed approval vote for UAT")
+            session.finish(terminal_used=False)
+            retries = [json.loads(line)["stage"] for line in
+                       (session.root / "retries.jsonl").read_text().splitlines()]
+            self.assertEqual(retries, ["UAT", "PRD"])
+            self.assertEqual([v["approvalId"] for v in session.votes()], ["UAT-new"])
+
+    def test_full_timeout_retry_approval_completion(self):
+        with TerminalSession(URL.decode().strip(), "--retry-approval-timeouts",
+                             "--approve-all", "--interval", "1",
+                             scenario="complete-after-approval") as session:
+            session.expect("Confirmed new attempt for PRD")
+            session.expect("Confirmed approval vote for PRD")
+            session.expect("Build 123: completed / succeeded")
+            session.finish()
+            self.assertEqual(len((session.root / "retries.jsonl").read_text().splitlines()), 2)
+            self.assertEqual({v["approvalId"] for v in session.votes()}, {"UAT-new", "PRD-new"})
+
+    def test_completion_between_retry_scan_and_monitor_does_not_skip_timeouts(self):
+        with TerminalSession(URL.decode().strip(), "--retry-approval-timeouts",
+                             "--interval", "1", scenario="late-timeout") as session:
+            session.expect("Build 123: completed / succeeded")
+            session.expect("Confirmed new attempt for PRD")
+            session.request_exit()
+            session.finish()
+            self.assertEqual(len((session.root / "retries.jsonl").read_text().splitlines()), 2)
+            self.assertEqual(session.votes(), [])
+
+    def test_retry_requires_its_own_confirmation_even_with_autoapprove(self):
+        with TerminalSession("--retry-approval-timeouts", "--autoapprove", "--once",
+                             scenario="timeout") as session:
+            session.expect("Azure DevOps build URL:")
+            session.send(URL)
+            session.expect("INCLUDING PRODUCTION")
+            session.expect("Type 'retry'")
+            self.assertFalse((session.root / "retries.jsonl").exists())
+            session.send(b"retry\n")
+            session.expect("Select stages to approve")
+            session.expect("> [ ] Build")
+            session.send(b"\x1b[B \r")
+            session.expect("Confirmed new attempt for UAT")
+            session.expect("Confirmed approval vote for UAT")
+            session.finish()
+            self.assertEqual([v["approvalId"] for v in session.votes()], ["UAT-new"])
+
+    def test_declining_retry_still_handles_manually_resumed_pipeline(self):
+        with TerminalSession("--retry-approval-timeouts", "--once",
+                             scenario="resumed") as session:
+            session.expect("Azure DevOps build URL:")
+            session.send(URL)
+            session.expect("Type 'retry'")
+            session.send(b"no\nyes\n")
+            session.expect("Automatic retry disabled.")
+            session.expect("> [ ] UAT")
+            session.send(b" \r")
+            session.expect("Type 'approve'")
+            session.send(b"approve\n")
+            session.expect("Confirmed approval vote for UAT")
+            session.finish()
+            self.assertFalse((session.root / "retries.jsonl").exists())
+
+    def test_timeout_retry_dry_run_and_default_monitor_are_read_only(self):
+        for flags in [(), ("--retry-approval-timeouts", "--dry-run")]:
+            with self.subTest(flags=flags), TerminalSession(
+                    URL.decode().strip(), "--once", *flags, scenario="timeout") as session:
+                session.expect("DRY RUN: would retry PRD" if flags else "Build 123: completed")
+                session.finish(terminal_used=False)
+                self.assertEqual(session.votes(), [])
+                self.assertFalse((session.root / "retries.jsonl").exists())
+
+    def test_retry_failure_is_not_repeated(self):
+        with TerminalSession(URL.decode().strip(), "--retry-approval-timeouts",
+                             "--once", scenario="retry-error") as session:
+            session.expect("retry write failed or uncertain")
+            session.finish(expected_code=1, terminal_used=False)
+            self.assertEqual(len((session.root / "retries.jsonl").read_text().splitlines()), 1)
+            self.assertEqual(session.votes(), [])
+
+    def test_stop_during_retry_verifies_attempt_without_retrying_next_stage(self):
+        with TerminalSession(URL.decode().strip(), "--retry-approval-timeouts",
+                             scenario="timeout") as session:
+            session.delay_call("stages", patch=True)
+            # The first stage write starts after several read-only queries.
+            session.wait_for_delayed_call()
+            session.request_exit()
+            session.expect("Stopping monitoring; waiting")
+            session.release_call()
+            session.finish()
+            self.assertEqual(len((session.root / "retries.jsonl").read_text().splitlines()), 1)
+            calls = [json.loads(line) for line in (session.root / "calls.jsonl").read_text().splitlines()]
+            stage_index = next(i for i, call in enumerate(calls) if "stages" in call)
+            self.assertTrue(all("timeline" in call for call in calls[stage_index + 1:]))
+            self.assertEqual(session.votes(), [])
+
     def test_refresh_timers_and_keyboard_work_during_delayed_call(self):
         with TerminalSession(URL.decode().strip(), "--interval", "30") as session:
             session.expect("Next refresh: 30s")

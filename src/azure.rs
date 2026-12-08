@@ -22,6 +22,7 @@ pub(crate) trait Api {
     fn timeline(&self) -> Result<Vec<Record>>;
     fn approval(&self, id: &str) -> Result<Approval>;
     fn approve(&self, id: &str, comment: &str) -> Result<()>;
+    fn retry_stage(&self, stage: &str) -> Result<()>;
 }
 
 /// Windows `Command` only appends `.exe`, but Azure CLI installs `az.cmd`.
@@ -88,12 +89,25 @@ impl Azure {
             command.arg(file.path());
             input = Some(file);
         }
-        let response = self.execute(&mut command, &format!("{area}/{resource}"));
+        let response = self.execute_response(
+            &mut command,
+            &format!("{area}/{resource}"),
+            resource == "stages" && body.is_some(),
+        );
         drop(input);
         response
     }
 
     fn execute(&self, command: &mut Command, operation: &str) -> Result<Value> {
+        self.execute_response(command, operation, false)
+    }
+
+    fn execute_response(
+        &self,
+        command: &mut Command,
+        operation: &str,
+        allow_empty: bool,
+    ) -> Result<Value> {
         command
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -141,6 +155,9 @@ impl Azure {
         );
         if !stderr.is_empty() {
             eprint!("{}", String::from_utf8_lossy(&stderr));
+        }
+        if allow_empty && stdout.iter().all(u8::is_ascii_whitespace) {
+            return Ok(Value::Null);
         }
         serde_json::from_slice(&stdout).context("az returned invalid JSON")
     }
@@ -237,6 +254,20 @@ impl Api for Azure {
             &[],
             &[],
             Some(&json!([{"approvalId": id, "status": "approved", "comment": comment}])),
+        )?;
+        Ok(())
+    }
+
+    fn retry_stage(&self, stage: &str) -> Result<()> {
+        self.invoke(
+            "build",
+            "stages",
+            &[
+                format!("buildId={}", self.target.build_id),
+                format!("stageRefName={stage}"),
+            ],
+            &[],
+            Some(&json!({"state": "retry", "forceRetryAllJobs": false})),
         )?;
         Ok(())
     }

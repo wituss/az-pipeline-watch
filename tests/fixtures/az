@@ -10,6 +10,7 @@ from pathlib import Path
 
 
 root = Path(os.environ["WATCH_TEST_STATE"])
+scenario = os.environ.get("WATCH_TEST_SCENARIO", "")
 args = sys.argv[1:]
 resource = "source-change" if args[0] == "rest" else args[args.index("--resource") + 1]
 with (root / "calls.jsonl").open("a") as log:
@@ -39,6 +40,21 @@ if resource == "builds":
                 "sourceVersion": "source-sha",
                 "triggerInfo": {"ci.message": "Merge feature",
                                 "ci.triggerRepository": "org/service"}}
+    if scenario:
+        response["status"] = (
+            "notStarted" if scenario == "resumed" or (root / "retries.jsonl").exists()
+            else "completed"
+        )
+        response["result"] = "succeeded" if response["status"] == "completed" else None
+        if scenario == "late-timeout" and not (root / "retries.jsonl").exists():
+            path = root / "build-count"
+            build_count = int(path.read_text()) + 1 if path.exists() else 1
+            path.write_text(str(build_count))
+            if build_count == 1:
+                response.update(status="inProgress", result=None)
+        if scenario == "complete-after-approval" and (root / "votes.jsonl").exists():
+            if len((root / "votes.jsonl").read_text().splitlines()) == 2:
+                response.update(status="completed", result="succeeded")
 elif resource == "source-change":
     response = {"value": [{"id": "source-sha", "message": "Merge feature",
                            "author": {"displayName": "Test Author"}}]}
@@ -65,6 +81,45 @@ elif resource == "timeline":
                  "state": "inProgress"},
             ])
     response = {"records": records}
+    if scenario:
+        retried = set()
+        retry_log = root / "retries.jsonl"
+        if retry_log.exists():
+            retried = {json.loads(line)["stage"] for line in retry_log.read_text().splitlines()}
+        records = []
+        for order, stage in enumerate(("Build", "UAT", "PRD"), 1):
+            resumed = stage in retried or scenario == "resumed"
+            stage_id = f"{stage}-attempt2" if resumed else stage
+            records.append({
+                "id": stage_id, "identifier": stage, "name": stage,
+                "type": "Stage", "state": "pending" if resumed and stage != "Build" else "completed",
+                "result": None if resumed and stage != "Build" else "succeeded" if stage == "Build" else "skipped",
+                "attempt": 2 if resumed else 1, "order": order,
+                "previousAttempts": [{"attempt": 1, "recordId": stage}] if resumed else [],
+            })
+            if stage != "Build":
+                records.extend([
+                    {"id": f"{stage}-check", "parentId": stage_id, "name": "Checkpoint",
+                     "type": "Checkpoint", "state": "inProgress" if resumed else "completed",
+                     "attempt": 1},
+                    {"id": f"{stage}-{'new' if resumed else 'old'}", "parentId": f"{stage}-check",
+                     "name": "Approval", "type": "Checkpoint.Approval",
+                     "state": "inProgress" if resumed else "completed", "attempt": 1},
+                ])
+        if scenario == "late-timeout" and (root / "build-count").exists():
+            if (root / "build-count").read_text() == "1":
+                for record in records:
+                    record.update(state="pending", result=None)
+        if scenario == "complete-after-approval" and (root / "votes.jsonl").exists():
+            approved = {
+                vote["approvalId"] for line in (root / "votes.jsonl").read_text().splitlines()
+                for vote in json.loads(line)
+            }
+            for record in records:
+                stage = record.get("identifier", record["id"].split("-")[0])
+                if f"{stage}-new" in approved:
+                    record.update(state="completed", result="succeeded")
+        response = {"records": records}
 elif resource == "approvals":
     votes = root / "votes.jsonl"
     if "--http-method" in args:
@@ -82,9 +137,21 @@ elif resource == "approvals":
                          for vote in json.loads(line)]
         approved = any(vote["approvalId"] == approval_id for vote in submitted)
         response = {"value": [{
-            "id": approval_id, "status": "approved" if approved else "pending",
+            "id": approval_id, "status": "approved" if approved else "timedOut" if approval_id.endswith("-old") else "pending",
             "permissions": "view, update", "steps": [],
         }]}
+elif resource == "stages":
+    assert args[args.index("--http-method") + 1] == "PATCH"
+    body = json.loads(Path(args[args.index("--in-file") + 1]).read_text())
+    assert body == {"state": "retry", "forceRetryAllJobs": False}
+    stage = next(arg.split("=", 1)[1] for arg in args if arg.startswith("stageRefName="))
+    with (root / "retries.jsonl").open("a") as log:
+        log.write(json.dumps({"stage": stage, "body": body}) + "\n")
+    if scenario == "retry-error":
+        print("Simulated uncertain retry write", file=sys.stderr)
+        sys.exit(1)
+    # Stages Update has no documented JSON response body.
+    sys.exit(0)
 else:
     print(f"Unexpected API resource: {resource}", file=sys.stderr)
     sys.exit(1)

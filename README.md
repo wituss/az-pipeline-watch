@@ -3,8 +3,9 @@
 A Rust CLI for monitoring Azure DevOps YAML pipeline runs and submitting
 environment/check approvals using your existing Azure CLI credentials.
 
-The watcher does not start builds, approve `ManualValidation` tasks or classic
-releases, or bypass checks and permissions.
+The watcher does not create new builds, approve `ManualValidation` tasks or classic
+releases, or bypass checks and permissions. Explicitly enabled stage retries
+restart stages within the existing build.
 
 ## Requirements
 
@@ -44,7 +45,7 @@ Always quote build URLs, especially when they contain `&`.
 az-pipeline-watch 'https://dev.azure.com/ORG/PROJECT/_build/results?buildId=123'
 ```
 
-Supplying a URL without approval flags is read-only. Status refreshes every
+Supplying a URL without approval or retry flags is read-only. Status refreshes every
 30 seconds in place in an interactive terminal; redirected output is plain text.
 The status shows watcher uptime, time until the next refresh, and pipeline
 duration from Azure DevOps start/finish timestamps. Timers update live both
@@ -82,7 +83,7 @@ Only one refresh runs at a time. The next interval starts when the current
 refresh finishes; `+`/`-` during a refresh change that next interval.
 Exit requests respond immediately in the UI, but wait for the current Azure CLI
 call and verification of any submitted approval to finish. No further polling
-or approvals are started after stopping, and failed or uncertain writes are
+or approval/retry writes are started after stopping, and failed or uncertain writes are
 never retried automatically. The `q` confirmation keeps timers running.
 
 ```bash
@@ -110,8 +111,13 @@ Enter the build URL, then use Up/Down to navigate, Space to select stages,
 and Enter to continue. Type `approve` to confirm; `q` or Escape cancels selection.
 If you enter anything other than `approve`, the watcher asks whether to exit.
 Answer `yes` to cancel or `no` (the default) to retry confirmation.
-Stages may be selected before their approvals become available. The build must
-be in progress.
+Stages may be selected before their approvals become available. In addition to
+in-progress builds, the selector accepts `notStarted` builds, including manually
+retried runs. A resumed stage with an active checkpoint and actionable approval
+can be approved even while the overall build remains `notStarted`; an ordinary
+queued build cannot be approved merely because it has this status.
+Completed builds with approval timeouts can be selected when stage retries are
+enabled and separately confirmed.
 
 To skip typing `approve` while still selecting stages manually:
 
@@ -160,6 +166,56 @@ Remove `--dry-run` only if you intend to approve that entire scope.
 
 Use `--request-timeout SECONDS` to change the timeout for individual Azure CLI
 calls (default: 120 seconds). Run `az-pipeline-watch --help` for all options.
+
+### Retry stages after approval timeouts
+
+Retry is a separate authorization from approving environments/checks.
+`--retry-approval-timeouts` permits retries of **all stages with their own timed-out
+approval, including production**, regardless of the approval selection or
+`--approve-through` boundary. It does not authorize any approval votes.
+
+```bash
+# Preview all eligible retries without writing anything.
+az-pipeline-watch 'BUILD_URL' --retry-approval-timeouts --dry-run --once
+
+# Retry timed-out stages and monitor, without approving them.
+az-pipeline-watch 'BUILD_URL' --retry-approval-timeouts
+
+# Retry all timed-out stages, but only approve through Stage_uat.
+az-pipeline-watch 'BUILD_URL' --retry-approval-timeouts --approve-through Stage_uat
+
+# Allow at most two retries per stage in this watcher session (default: one).
+az-pipeline-watch 'BUILD_URL' --retry-approval-timeouts --max-stage-retries 2
+
+# Interactive mode: separate retry authorization and approval selection.
+az-pipeline-watch --retry-approval-timeouts
+```
+
+In interactive mode, type `retry` at the separate retry prompt. This authorizes
+current and future approval-timeout retries in the session up to the configured
+limit, including production. `--autoapprove` does not skip this prompt. Declining
+retry still permits handling a run already resumed manually.
+
+Timeouts are identified from Azure's `timedOut` approval status linked to a
+completed stage's current attempt, not from the overall build result. A build
+marked `completed/succeeded` can still have skipped stages with timed-out
+approvals. Rejected/canceled approvals, canceled builds, ordinary task failures,
+other check failures and skipped stages without their own approval timeout do
+not qualify.
+
+The watcher rechecks each candidate before retrying and refreshes the timeline
+between retries, since an upstream retry may already restart downstream stages.
+It does not force all previously completed jobs to rerun. After submitting retry,
+it confirms a newer stage attempt with bounded read-only polling using the
+`--request-timeout` window. A failed, uncertain or unconfirmed write stops the
+watcher and is **never automatically resent**. Inspect Azure DevOps before
+restarting the watcher after such an error.
+
+Limits are per process/session, not persisted across restarts. A repeated timeout
+after the limit is exhausted exits with an error even if the build result is
+`succeeded`. `--once` can submit retries and verify their new attempts, but does
+not wait for new approvals to appear. `--dry-run` prevents both retry and approval
+writes. `--list-stages` remains read-only and conflicts with retry flags.
 
 ## Development and releases
 

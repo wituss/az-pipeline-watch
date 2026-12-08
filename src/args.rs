@@ -23,10 +23,16 @@ pub(crate) struct Args {
     /// Approve all available approvals belonging to this build, including production
     #[arg(long)]
     pub(crate) approve_all: bool,
-    /// Print planned approvals, but never send PATCH requests
+    /// Retry all stages whose own approval timed out, including production
+    #[arg(long, conflicts_with = "list_stages")]
+    pub(crate) retry_approval_timeouts: bool,
+    /// Maximum retries per stage in this process (default: 1; requires --retry-approval-timeouts)
+    #[arg(long, requires = "retry_approval_timeouts", value_parser = clap::value_parser!(u64).range(1..))]
+    pub(crate) max_stage_retries: Option<u64>,
+    /// Print planned approvals and stage retries, but never send PATCH requests
     #[arg(long)]
     pub(crate) dry_run: bool,
-    /// Check once and exit (approval flags still apply unless --dry-run is set)
+    /// Check once and exit (approval/retry flags still apply unless --dry-run is set)
     #[arg(long)]
     pub(crate) once: bool,
     /// List stages and their existing approvals once, without submitting any votes

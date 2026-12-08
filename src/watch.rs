@@ -9,7 +9,7 @@ use std::{
 use crate::{
     azure::Api,
     display::{WatchDisplay, pipeline_info, timer_line},
-    model::{Build, approval_stages},
+    model::{Build, approval_stages, can_approve},
     policy::Policy,
 };
 
@@ -73,6 +73,9 @@ pub(crate) fn cycle(
             stage.name
         )
         .expect("writing to a String cannot fail");
+        if let Some(attempt) = stage.attempt {
+            writeln!(output, "    Attempt: {attempt}").expect("writing to a String cannot fail");
+        }
     }
     if records.iter().any(|r| {
         r.state != "completed"
@@ -127,7 +130,25 @@ pub(crate) fn cycle(
         if stopped.load(Ordering::Relaxed) {
             break;
         }
-        if current_build.status != "inProgress" || !api.approval(&id)?.actionable() {
+        let current_records = api.timeline()?;
+        if stopped.load(Ordering::Relaxed) {
+            break;
+        }
+        let same_stage = records
+            .iter()
+            .find(|r| r.kind == "Stage" && r.identifier.as_deref() == Some(&stage))
+            .zip(
+                current_records
+                    .iter()
+                    .find(|r| r.kind == "Stage" && r.identifier.as_deref() == Some(&stage)),
+            )
+            .is_some_and(|(before, after)| {
+                before.id == after.id && before.attempt == after.attempt
+            });
+        if !same_stage
+            || !can_approve(&current_build, &current_records, &id)?
+            || !api.approval(&id)?.actionable()
+        {
             writeln!(output, "  Approval/build changed; leaving {id} untouched.")
                 .expect("writing to a String cannot fail");
             continue;
