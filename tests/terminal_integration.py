@@ -29,7 +29,7 @@ else:
 BINARY = Path(sys.argv.pop(1) if len(sys.argv) > 1 else
               "target/release/az-pipeline-watch").resolve()
 URL = b"https://dev.azure.com/org/project/_build/results?buildId=123\n"
-LOADING = b"Loading metadata pipeline..."
+LOADING = b"Loading pipeline metadata..."
 
 
 def fake_az_environment(root, api_error=False, scenario=None):
@@ -193,7 +193,7 @@ class TerminalSession:
         self.wait_for_delayed_call()
         calls = (self.root / "calls.jsonl").read_text()
         deadline = time.monotonic() + 5
-        while len(set(re.findall(rb"Loading metadata pipeline\.\.\. ([|/\\-])", self.output))) < 2:
+        while len(set(re.findall(rb"Loading pipeline metadata\.\.\. ([|/\\-])", self.output))) < 2:
             if time.monotonic() >= deadline:
                 raise AssertionError("Loading indicator did not animate")
             self.read()

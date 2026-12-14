@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MESSAGE: &str = "Loading metadata pipeline...";
+const MESSAGE: &str = "Loading pipeline metadata...";
 const FRAME_INTERVAL: Duration = Duration::from_millis(100);
 
 pub(crate) struct Spinner {
